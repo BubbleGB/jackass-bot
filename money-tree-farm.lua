@@ -1,6 +1,5 @@
 local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
-local RunService = game:GetService("RunService")
 local player = Players.LocalPlayer
 local env = getgenv()
 local previous = env.MoneyTreeFarm
@@ -10,86 +9,335 @@ if previous then
     pcall(function() previous:Destroy() end)
 end
 local Luna = loadstring(game:HttpGet("https://raw.githubusercontent.com/Nebula-Softworks/Luna-Interface-Suite/refs/heads/master/source.lua"))()
-local state = {enabled = false, alive = true, status = "Ready", broken = 0, mode = initialMode, autoFeed = true, autoBuy = true, speedEnabled = false, walkSpeed = 24}
+local state = {enabled = false, alive = true, status = "Ready", broken = 0, mode = initialMode, autoFeed = true, autoBuy = true, avoidThreats = true}
 env.MoneyTreeFarm = state
 local skipped = setmetatable({}, {__mode = "k"})
-local baseSpeeds = setmetatable({}, {__mode = "k"})
-local walkingHumanoid
-local facingHumanoid
-local savedAutoRotate
-local facingAttachment
-local facingOrientation
 local statusLabel
 local runId = 0
-local controls = require(player.PlayerScripts.PlayerModule):GetControls()
-local savedControlsEnabled
-local function releaseControls()
-    if savedControlsEnabled ~= nil then
-        if savedControlsEnabled then controls:Enable() end
-        savedControlsEnabled = nil
-    end
-end
 
 local function status(text)
     state.status = text
     if statusLabel then statusLabel:Set(text) end
 end
 
-local function stopWalking()
-    if walkingHumanoid and walkingHumanoid.Parent then
-        local root = walkingHumanoid.RootPart
-        if root then walkingHumanoid:MoveTo(root.Position) end
-        walkingHumanoid:Move(Vector3.zero)
-    end
-    walkingHumanoid = nil
+local input = game:GetService("VirtualInputManager")
+local inputService = game:GetService("UserInputService")
+local guiService = game:GetService("GuiService")
+local keybinds = require(player.PlayerScripts.Modules.Keybinds)
+local heldKeys = {}
+local mouseHeld = false
+local lastMousePosition = Vector2.zero
+local window
+local launcherGui
+local launcherButton
+local panelRequested = false
+local panelBusy = false
+
+local function setKey(key, down)
+    if (heldKeys[key] == true) == down then return end
+    input:SendKeyEvent(down, key, false, game)
+    heldKeys[key] = down or nil
 end
 
-local function stopFacing()
-    if facingOrientation then facingOrientation:Destroy() facingOrientation = nil end
-    if facingAttachment then facingAttachment:Destroy() facingAttachment = nil end
-    if facingHumanoid and facingHumanoid.Parent then facingHumanoid.AutoRotate = savedAutoRotate end
-    facingHumanoid = nil
+local function releaseKeys()
+    for key in pairs(heldKeys) do pcall(function() input:SendKeyEvent(false, key, false, game) end) end
+    table.clear(heldKeys)
+    if mouseHeld then
+        pcall(function() input:SendMouseButtonEvent(lastMousePosition.X, lastMousePosition.Y, 0, false, game, 0) end)
+        mouseHeld = false
+    end
+end
+
+local function pressKey(key, duration)
+    setKey(key, true)
+    task.wait(duration or 0.08)
+    setKey(key, false)
+end
+
+local function clickAt(position)
+    lastMousePosition = position
+    input:SendMouseMoveEvent(position.X, position.Y, game)
+    input:SendMouseButtonEvent(position.X, position.Y, 0, true, game, 0)
+    mouseHeld = true
+    task.wait(0.06)
+    input:SendMouseButtonEvent(position.X, position.Y, 0, false, game, 0)
+    mouseHeld = false
+end
+
+local function visible(gui)
+    if gui.AbsoluteSize.X < 1 or gui.AbsoluteSize.Y < 1 then return false end
+    local parent = gui
+    while parent do
+        if parent:IsA("GuiObject") and not parent.Visible then return false end
+        if parent:IsA("ScreenGui") and not parent.Enabled then return false end
+        parent = parent.Parent
+    end
+    return true
+end
+
+local function guiCenter(gui)
+    local center = gui.AbsolutePosition + gui.AbsoluteSize / 2
+    return center + guiService:GetGuiInset()
+end
+
+local function hideFarmWindow()
+    if not window or not window.State then return end
+    local parent = gethui and gethui() or game:GetService("CoreGui")
+    for _, gui in ipairs(parent:GetChildren()) do
+        local main = gui:FindFirstChild("SmartWindow")
+        local controls = main and main:FindFirstChild("Controls")
+        local close = controls and controls:FindFirstChild("Close")
+        local button = close and close:FindFirstChild("ImageLabel")
+        if button and visible(button) then
+            local point = guiCenter(button)
+            local viewport = workspace.CurrentCamera.ViewportSize
+            if point.X > viewport.X or point.X < 0 then
+                local start = Vector2.new(math.clamp(main.AbsolutePosition.X + 100, 30, viewport.X - 30), main.AbsolutePosition.Y + 15) + guiService:GetGuiInset()
+                lastMousePosition = start
+                input:SendMouseMoveEvent(start.X, start.Y, game)
+                input:SendMouseButtonEvent(start.X, start.Y, 0, true, game, 0)
+                mouseHeld = true
+                local delta = Vector2.new(viewport.X / 2 - (main.AbsolutePosition.X + main.AbsoluteSize.X / 2), 0)
+                for step = 1, 12 do
+                    lastMousePosition = start + delta * (step / 12)
+                    input:SendMouseMoveEvent(lastMousePosition.X, lastMousePosition.Y, game)
+                    task.wait(0.02)
+                end
+                input:SendMouseButtonEvent(lastMousePosition.X, lastMousePosition.Y, 0, false, game, 0)
+                mouseHeld = false
+                task.wait(0.4)
+                point = guiCenter(button)
+            end
+            clickAt(point)
+            task.wait(0.4)
+            local mobile = gui:FindFirstChild("MobileSupport")
+            if mobile then mobile.Visible = false end
+            panelRequested = false
+            return
+        end
+    end
+end
+
+local movementKeys = {Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D}
+local function steerToward(position, root, run, turnCamera)
+    local camera = workspace.CurrentCamera
+    local direction = Vector3.new(position.X - root.Position.X, 0, position.Z - root.Position.Z)
+    if not camera or direction.Magnitude < 0.1 then return end
+    direction = direction.Unit
+    local forward = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
+    if forward.Magnitude < 0.01 then return end
+    forward = forward.Unit
+    local right = Vector3.new(-forward.Z, 0, forward.X)
+    local frontDot, sideDot = direction:Dot(forward), direction:Dot(right)
+    local wanted = {
+        [Enum.KeyCode.W] = frontDot > 0.38,
+        [Enum.KeyCode.S] = frontDot < -0.38,
+        [Enum.KeyCode.D] = sideDot > 0.38,
+        [Enum.KeyCode.A] = sideDot < -0.38
+    }
+    for _, key in ipairs(movementKeys) do setKey(key, wanted[key]) end
+    setKey(Enum.KeyCode.Left, turnCamera and sideDot < -0.3)
+    setKey(Enum.KeyCode.Right, turnCamera and sideDot > 0.3)
+    setKey(Enum.KeyCode.Q, run)
+end
+
+local function equipFromHotbar(axe, character)
+    if axe.Parent == character then return true end
+    hideFarmWindow()
+    local gui = player.PlayerGui:FindFirstChild("BackpackGui")
+    local hotbar = gui and gui:FindFirstChild("Hotbar", true)
+    local numberKeys = {Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three, Enum.KeyCode.Four, Enum.KeyCode.Five, Enum.KeyCode.Six, Enum.KeyCode.Seven, Enum.KeyCode.Eight, Enum.KeyCode.Nine}
+    if hotbar then
+        for _, slot in ipairs(hotbar:GetChildren()) do
+            local name = slot:FindFirstChild("ToolName")
+            local index = tonumber(slot.Name)
+            if name and name.Text == axe.Name and index and numberKeys[index] and visible(slot) then
+                pressKey(numberKeys[index])
+                task.wait(0.2)
+                return axe.Parent == character
+            end
+        end
+    end
+    status("Waiting for axe in hotbar slots 1–9")
+    return false
+end
+
+local function clickSit(seat)
+    local prompt = seat:FindFirstChildOfClass("ProximityPrompt")
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if prompt and prompt.Enabled and root and (root.Position - seat.Position).Magnitude <= prompt.MaxActivationDistance then
+        pressKey(prompt.KeyboardKeyCode, math.max(0.15, prompt.HoldDuration + 0.1))
+        return true
+    end
+    local projected, onScreen = workspace.CurrentCamera:WorldToViewportPoint(seat.Position)
+    if not onScreen then return false end
+    local best, distance
+    for _, parent in ipairs({player.PlayerGui, game:GetService("CoreGui")}) do
+        for _, gui in ipairs(parent:GetDescendants()) do
+            if (gui:IsA("TextLabel") or gui:IsA("TextButton")) and gui.Text:lower() == "sit" and visible(gui) then
+                local d = (guiCenter(gui) - (Vector2.new(projected.X, projected.Y) + guiService:GetGuiInset())).Magnitude
+                if d < 180 and (not distance or d < distance) then best, distance = gui, d end
+            end
+        end
+    end
+    if best then clickAt(guiCenter(best)) return true end
+    return false
+end
+
+local function worldClickBlocked(position)
+    local localPoint = position - guiService:GetGuiInset()
+    for _, parent in ipairs({player.PlayerGui, game:GetService("CoreGui")}) do
+        local ok, objects = pcall(function() return parent:GetGuiObjectsAtPosition(localPoint.X, localPoint.Y) end)
+        if ok then
+            for _, gui in ipairs(objects) do
+                if visible(gui) and (gui:IsA("GuiButton") or gui:IsA("TextBox")) then return true end
+            end
+        end
+    end
+    if window and window.State then return true end
+    if launcherButton and visible(launcherButton) then
+        local topLeft = launcherButton.AbsolutePosition
+        local size = launcherButton.AbsoluteSize
+        if localPoint.X >= topLeft.X and localPoint.Y >= topLeft.Y and localPoint.X <= topLeft.X + size.X and localPoint.Y <= topLeft.Y + size.Y then return true end
+    end
+    return false
+end
+
+local function clickTree(tree, character)
+    local camera = workspace.CurrentCamera
+    local screen, onScreen = camera:WorldToViewportPoint(tree.Position)
+    if not onScreen then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character}
+    local ray = camera:ViewportPointToRay(screen.X, screen.Y)
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * ((tree.Position - ray.Origin).Magnitude + 3), params)
+    local visuals = workspace:FindFirstChild("TreeVisuals")
+    if not hit or (hit.Instance ~= tree and not (visuals and hit.Instance:IsDescendantOf(visuals))) then return false end
+    local position = Vector2.new(screen.X, screen.Y) + guiService:GetGuiInset()
+    if worldClickBlocked(position) then return false end
+    clickAt(position)
+    return true
+end
+
+local threatCache = {}
+local threatCacheTime = 0
+local damageConnection
+local watchedHumanoid
+local lastHealth
+local lastDamageTime = -math.huge
+local recentAttacker
+local recentAttackerUntil = 0
+
+local function actorRoot(model)
+    if not model or not model:IsA("Model") then return nil end
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health <= 0 then return nil end
+    local health = model:GetAttribute("Health")
+    if type(health) == "number" and health <= 0 then return nil end
+    return model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+end
+
+local function threats()
+    if os.clock() - threatCacheTime < 0.3 then return threatCache end
+    threatCacheTime = os.clock()
+    table.clear(threatCache)
+    local seen = {}
+    local function add(model, radius)
+        local root = actorRoot(model)
+        if root and model ~= player.Character and not seen[model] then
+            seen[model] = true
+            table.insert(threatCache, {model = model, root = root, radius = radius})
+        end
+    end
+    for _, name in ipairs({"Barbarians", "TreeEntity", "Entities"}) do
+        local folder = workspace:FindFirstChild(name)
+        if folder then
+            for _, model in ipairs(folder:GetChildren()) do
+                local kind = tostring(model:GetAttribute("EntityType") or model.Name):lower()
+                if kind:find("barbarian", 1, true) or kind:find("treeminion", 1, true) then add(model, 60)
+                elseif kind:find("treelord", 1, true) and not kind:find("board", 1, true) then add(model, 100) end
+            end
+        end
+    end
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= player and other.Team and other.Team.Name == "Barbarian" then add(other.Character, 60) end
+    end
+    if state.needRetreat or os.clock() < recentAttackerUntil then add(recentAttacker, 80) end
+    return threatCache
+end
+
+local function treeSafe(position)
+    if not state.avoidThreats then return true end
+    for _, threat in ipairs(threats()) do
+        if threat.root.Parent and (threat.root.Position - position).Magnitude < threat.radius then return false end
+    end
+    return true
+end
+
+local function requestRetreat()
+    if not state.avoidThreats then return end
+    if state.target then skipped[state.target] = os.clock() + 120 end
+    if state.destinationTree then skipped[state.destinationTree] = os.clock() + 120 end
+    state.needRetreat = true
+    releaseKeys()
+end
+
+local function watchDamage(humanoid, root)
+    if watchedHumanoid == humanoid then return end
+    if damageConnection then damageConnection:Disconnect() end
+    watchedHumanoid = humanoid
+    lastHealth = humanoid.Health
+    damageConnection = humanoid.HealthChanged:Connect(function(health)
+        if health < lastHealth and health > 0 and state.enabled then
+            lastDamageTime = os.clock()
+            local closest, distance
+            for _, object in ipairs(workspace:GetDescendants()) do
+                local model = object:IsA("Humanoid") and object.Parent
+                local otherRoot = actorRoot(model)
+                if otherRoot and model ~= player.Character and model:FindFirstChildOfClass("Humanoid") then
+                    local d = (otherRoot.Position - root.Position).Magnitude
+                    if d < 80 and (not distance or d < distance) then closest, distance = model, d end
+                end
+            end
+            recentAttacker = closest
+            recentAttackerUntil = os.clock() + 30
+            threatCacheTime = 0
+            requestRetreat()
+        end
+        lastHealth = health
+    end)
+end
+
+local function imminentThreat(position)
+    if not state.avoidThreats then return false end
+    for _, threat in ipairs(threats()) do
+        if threat.root.Parent and (threat.root.Position - position).Magnitude < 22 then return true end
+    end
+    return false
+end
+
+local function stopWalking()
+    releaseKeys()
 end
 
 function state:SetEnabled(value)
     runId = runId + 1
     self.enabled = value
     if value then
-        if savedControlsEnabled == nil then savedControlsEnabled = controls.controlsEnabled ~= false end
-        controls:Disable()
-    else
-        releaseControls()
+        task.defer(function() if state.alive and state.enabled then hideFarmWindow() end end)
     end
     stopWalking()
-    stopFacing()
+    releaseKeys()
     if not value then status("Stopped") end
 end
 
-function state:SetSpeedEnabled(value)
-    self.speedEnabled = value
-    if not value then
-        for humanoid, speed in pairs(baseSpeeds) do
-            if humanoid.Parent then humanoid.WalkSpeed = speed end
-        end
-        table.clear(baseSpeeds)
-    end
-end
-
-local speedConnection = RunService.Heartbeat:Connect(function()
-    if not state.speedEnabled then return end
-    local character = player.Character
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    if humanoid then
-        if baseSpeeds[humanoid] == nil then baseSpeeds[humanoid] = humanoid.WalkSpeed end
-        if humanoid.WalkSpeed ~= state.walkSpeed then humanoid.WalkSpeed = state.walkSpeed end
-    end
-end)
-
 function state:Destroy()
     self:SetEnabled(false)
-    self:SetSpeedEnabled(false)
     self.alive = false
-    speedConnection:Disconnect()
+    if damageConnection then damageConnection:Disconnect() end
+    if launcherGui then launcherGui:Destroy() end
+    if window then window.State = true end
     Luna:Destroy()
     if env.MoneyTreeFarm == self then env.MoneyTreeFarm = nil end
 end
@@ -133,12 +381,17 @@ local function updateMode()
     return state.mode
 end
 
+local function matchesMode(tree)
+    if state.mode == "Fruit" then return tree:GetAttribute("TreeType") == "Fruit" or tree:GetAttribute("RewardType") == "Hunger" end
+    return tree:GetAttribute("TreeType") == "Money" or tree:GetAttribute("RewardType") == "Money"
+end
+
 local function nearest(root)
     local folder = workspace:FindFirstChild("Trees")
     local best, distance
     if not folder then return end
     for _, tree in ipairs(folder:GetChildren()) do
-        if tree:IsA("BasePart") and tree:GetAttribute("TreeType") == state.mode and healthy(tree) and allowed(tree) and (skipped[tree] or 0) < os.clock() then
+        if tree:IsA("BasePart") and matchesMode(tree) and healthy(tree) and allowed(tree) and treeSafe(tree.Position) and (skipped[tree] or 0) < os.clock() then
             local d = (tree.Position - root.Position).Magnitude
             if not distance or d < distance then best, distance = tree, d end
         end
@@ -147,13 +400,10 @@ local function nearest(root)
 end
 
 local function walkTo(character, humanoid, root, destination, valid)
-    stopFacing()
-    if humanoid.Sit then
-        humanoid.Sit = false
-        humanoid.Jump = true
-        task.wait(0.2)
-    end
-    walkingHumanoid = humanoid
+    releaseKeys()
+    hideFarmWindow()
+    if inputService:GetFocusedTextBox() then status("Waiting for text input to close") return false end
+    if humanoid.Sit then pressKey(Enum.KeyCode.Space) task.wait(0.2) end
     local arrived = false
     for attempt = 1, 3 do
         if not valid() then break end
@@ -171,51 +421,83 @@ local function walkTo(character, humanoid, root, destination, valid)
             if index == 1 then continue end
             nextIndex = index
             if not valid() or blocked then arrived = false break end
-            if waypoint.Action == Enum.PathWaypointAction.Jump then humanoid.Jump = true end
-            humanoid:MoveTo(waypoint.Position)
-            local timeout = math.max(4, (root.Position - waypoint.Position).Magnitude / math.max(humanoid.WalkSpeed, 1) * 3 + 2)
-            local deadline = os.clock() + timeout
+            if waypoint.Action == Enum.PathWaypointAction.Jump then pressKey(Enum.KeyCode.Space) end
+            local deadline = os.clock() + math.max(5, (root.Position - waypoint.Position).Magnitude / math.max(humanoid.WalkSpeed, 1) * 3 + 2)
             local bestDistance = math.huge
             local lastProgress = os.clock()
             while valid() and not blocked do
                 local delta = root.Position - waypoint.Position
                 local horizontal = Vector3.new(delta.X, 0, delta.Z).Magnitude
-                if horizontal < 1.5 and math.abs(delta.Y) < 6 then break end
-                if (root.Position - previousPosition).Magnitude > math.max(12, humanoid.WalkSpeed * 0.3) then
-                    state.lastMovementIssue = "Game moved character; recalculating walking route"
-                    blocked = true
-                    break
-                end
+                if horizontal < 1.6 and math.abs(delta.Y) < 6 then break end
+                if inputService:GetFocusedTextBox() or (root.Position - previousPosition).Magnitude > math.max(12, humanoid.WalkSpeed * 0.3) then blocked = true break end
                 previousPosition = root.Position
                 if horizontal < bestDistance - 0.2 then bestDistance = horizontal lastProgress = os.clock() end
                 if os.clock() > deadline or os.clock() - lastProgress > 3 then blocked = true break end
+                steerToward(waypoint.Position, root, true, true)
                 task.wait(0.05)
             end
             if not valid() or blocked then arrived = false break end
         end
         connection:Disconnect()
         if arrived then break end
-        humanoid:MoveTo(root.Position)
+        releaseKeys()
     end
-    stopWalking()
+    releaseKeys()
     return arrived and valid()
 end
 
-local function startFacing(humanoid, root, tree)
-    stopFacing()
-    facingHumanoid = humanoid
-    savedAutoRotate = humanoid.AutoRotate
-    humanoid.AutoRotate = false
-    facingAttachment = Instance.new("Attachment")
-    facingAttachment.Parent = root
-    facingOrientation = Instance.new("AlignOrientation")
-    facingOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
-    facingOrientation.Attachment0 = facingAttachment
-    facingOrientation.MaxTorque = 100000
-    facingOrientation.MaxAngularVelocity = 5
-    facingOrientation.Responsiveness = 20
-    facingOrientation.CFrame = CFrame.lookAt(Vector3.zero, Vector3.new(tree.Position.X - root.Position.X, 0, tree.Position.Z - root.Position.Z))
-    facingOrientation.Parent = root
+local function faceTree(root, tree, valid)
+    local deadline = os.clock() + 0.8
+    while valid() and os.clock() < deadline do
+        local delta = Vector3.new(tree.Position.X - root.Position.X, 0, tree.Position.Z - root.Position.Z)
+        if delta.Magnitude < 0.1 then break end
+        if root.CFrame.LookVector:Dot(delta.Unit) > 0.95 then break end
+        steerToward(tree.Position, root, false, true)
+        task.wait(0.03)
+    end
+    releaseKeys()
+end
+
+local function retreat(character, humanoid, root, baseValid)
+    state.target = nil
+    state.destinationTree = nil
+    status("Running away from danger")
+    local away = Vector3.zero
+    local nearest = math.huge
+    for _, threat in ipairs(threats()) do
+        if threat.root.Parent then
+            local delta = root.Position - threat.root.Position
+            local horizontal = Vector3.new(delta.X, 0, delta.Z)
+            nearest = math.min(nearest, delta.Magnitude)
+            if horizontal.Magnitude > 0.1 then away = away + horizontal.Unit / math.max(horizontal.Magnitude, 1) end
+        end
+    end
+    if nearest > 110 and os.clock() - lastDamageTime > 6 then state.needRetreat = false return end
+    if away.Magnitude < 0.01 then away = -Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z) end
+    away = away.Unit
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character}
+    local candidates = {}
+    for _, angle in ipairs({0, 45, -45, 90, -90, 135, -135, 180}) do
+        local direction = CFrame.Angles(0, math.rad(angle), 0):VectorToWorldSpace(away)
+        local position = root.Position + direction * 55
+        local floor = workspace:Raycast(position + Vector3.new(0, 40, 0), Vector3.new(0, -120, 0), params)
+        if floor then
+            local score = 250
+            for _, threat in ipairs(threats()) do
+                if threat.root.Parent then score = math.min(score, (floor.Position - threat.root.Position).Magnitude) end
+            end
+            table.insert(candidates, {position = floor.Position, score = score})
+        end
+    end
+    table.sort(candidates, function(a, b) return a.score > b.score end)
+    for _, candidate in ipairs(candidates) do
+        if not baseValid() then return end
+        if walkTo(character, humanoid, root, candidate.position, baseValid) then return end
+    end
+    status("Looking for a clear escape route")
+    task.wait(0.5)
 end
 
 local nextShopCheck = 0
@@ -242,13 +524,13 @@ local function paidOptions()
     if not store then return options end
     local signs = store:FindFirstChild("Signs")
     local seats = store:FindFirstChild("CustomerSeats")
-    for _, tier in ipairs({{name = "Best Axe", seat = "3"}, {name = "Good Axe", seat = "2"}, {name = "Basic Axe", seat = "1"}}) do
+    for _, tier in ipairs({{name = "Best Axe", seat = "3"}, {name = "Good Axe", seat = "2"}}) do
         local sign = signs and signs:FindFirstChild(tier.seat)
         local gui = sign and sign:FindFirstChildOfClass("SurfaceGui")
         local label = gui and gui:FindFirstChild("WorkStatus")
         local seat = seats and seats:FindFirstChild(tier.seat)
         local price = label and signPrice(label.Text)
-        if seat and price then table.insert(options, {name = tier.name, seat = seat, price = price, rank = axeRanks[tier.name]}) end
+        if seat then table.insert(options, {name = tier.name, seat = seat, price = price, rank = axeRanks[tier.name]}) end
     end
     return options
 end
@@ -261,23 +543,23 @@ local function freeOption()
 end
 
 local function leaveSeat(humanoid)
-    if humanoid.Sit then humanoid.Jump = true humanoid.Sit = false end
+    if humanoid.Sit and state.enabled and not (window and window.State) then pressKey(Enum.KeyCode.Space) end
 end
 
 local function obtainAxe(option, character, humanoid, root, valid)
     local seat = option.seat
     if not seat.Parent or seat.Disabled or (seat.Occupant and seat.Occupant ~= humanoid) then return nil end
-    if moneyBalance() < option.price then return nil end
+    if option.price and moneyBalance() < option.price then return nil end
     status("Walking to get " .. option.name)
     leaveSeat(humanoid)
     if not walkTo(character, humanoid, root, seat.Position, valid) then return nil end
-    if not valid() or moneyBalance() < option.price then return nil end
+    if not valid() or (option.price and moneyBalance() < option.price) then return nil end
     local existing = getAxe(character)
-    local prompt = seat:FindFirstChildOfClass("ProximityPrompt")
-    if humanoid.SeatPart ~= seat and prompt and prompt.Enabled and (root.Position - seat.Position).Magnitude <= prompt.MaxActivationDistance then
-        prompt:InputHoldBegin()
-        task.wait(prompt.HoldDuration + 0.1)
-        prompt:InputHoldEnd()
+    if humanoid.SeatPart ~= seat then
+        local deadline = os.clock() + 2
+        while valid() and os.clock() < deadline and humanoid.SeatPart ~= seat do
+            if clickSit(seat) then task.wait(0.3) else task.wait(0.1) end
+        end
     end
     status("Waiting for " .. option.name)
     local deadline = os.clock() + 20
@@ -304,14 +586,16 @@ local function ensureAxe(character, humanoid, root, valid)
         return current
     end
     local rank = current and (axeRanks[current.Name] or 1) or 0
+    local attemptedShop = false
     for _, option in ipairs(paidOptions()) do
-        if option.rank > rank and option.price <= moneyBalance() and not option.seat.Occupant then
+        if option.rank > rank and (not option.price or option.price <= moneyBalance()) and (moneyBalance() > 0 or option.price == 0) and not option.seat.Occupant then
+            attemptedShop = true
             nextShopCheck = os.clock() + 30
             local axe = obtainAxe(option, character, humanoid, root, valid)
             if axe then state.lastPurchase = axe.Name return axe end
             if not valid() then return nil end
             current = getAxe(character)
-            if current then return current end
+            rank = current and (axeRanks[current.Name] or 1) or 0
         end
     end
     if not current and valid() then
@@ -323,7 +607,7 @@ local function ensureAxe(character, humanoid, root, valid)
         end
         status("Waiting for an available axe vendor")
     end
-    nextShopCheck = os.clock() + 10
+    nextShopCheck = os.clock() + (attemptedShop and 60 or 10)
     return getAxe(character)
 end
 
@@ -333,9 +617,16 @@ local function farmOne()
     local root = character and character:FindFirstChild("HumanoidRootPart")
     if not humanoid or not root or humanoid.Health <= 0 then status("Waiting for character") task.wait(1) return end
     if player:GetAttribute("IsInCutscene") then status("Waiting for cutscene") task.wait(1) return end
+    watchDamage(humanoid, root)
     local generation = runId
+    local function baseValid()
+        return state.alive and state.enabled and runId == generation and player.Character == character and humanoid.Health > 0 and not player:GetAttribute("IsInCutscene") and not panelRequested and not (window and window.State)
+    end
+    if imminentThreat(root.Position) then requestRetreat() end
+    if state.needRetreat then retreat(character, humanoid, root, baseValid) return end
     local function valid()
-        return state.alive and state.enabled and runId == generation and player.Character == character and humanoid.Health > 0 and not player:GetAttribute("IsInCutscene")
+        if imminentThreat(root.Position) then requestRetreat() end
+        return baseValid() and not state.needRetreat
     end
     local axe = ensureAxe(character, humanoid, root, valid)
     if not axe then task.wait(1) return end
@@ -343,17 +634,32 @@ local function farmOne()
     local mode = updateMode()
     local tree = nearest(root)
     if not tree then status("Waiting for accessible " .. mode:lower() .. " trees") task.wait(1) return end
+    local retarget = false
+    local nextTargetCheck = 0
     local function treeValid()
-        return valid() and healthy(tree) and allowed(tree) and updateMode() == mode
+        if not valid() or not healthy(tree) or not allowed(tree) or not treeSafe(tree.Position) or updateMode() ~= mode then return false end
+        if not state.target and os.clock() >= nextTargetCheck then
+            nextTargetCheck = os.clock() + 1
+            local closer = nearest(root)
+            if closer and closer ~= tree then
+                local currentDistance = (tree.Position - root.Position).Magnitude
+                local closerDistance = (closer.Position - root.Position).Magnitude
+                if currentDistance > 20 and closerDistance + 8 < currentDistance * 0.8 then retarget = true end
+            end
+        end
+        return not retarget
     end
-    humanoid:EquipTool(axe)
+    if not equipFromHotbar(axe, character) then task.wait(0.5) return end
+    state.destinationTree = tree
     local horizontal = Vector3.new(root.Position.X - tree.Position.X, 0, root.Position.Z - tree.Position.Z)
     local direction = horizontal.Magnitude > 0.1 and horizontal.Unit or Vector3.zAxis
     local position = tree.Position + direction * 4
     position = Vector3.new(position.X, tree.Position.Y - tree.Size.Y / 2, position.Z)
     status("Walking to " .. mode:lower() .. " tree")
     if not walkTo(character, humanoid, root, position, treeValid) then
-        if treeValid() then skipped[tree] = os.clock() + 15 status("Walking route blocked; trying another tree") end
+        state.destinationTree = nil
+        if retarget then status("Switching to a closer target")
+        elseif treeValid() then skipped[tree] = os.clock() + 10 status("Walking route blocked; trying another tree") end
         return
     end
     if not treeValid() then return end
@@ -361,7 +667,7 @@ local function farmOne()
     state.startHealth = tree:GetAttribute("Health")
     local health = state.startHealth
     local lastProgress = os.clock()
-    startFacing(humanoid, root, tree)
+    faceTree(root, tree, treeValid)
     status("Chopping " .. mode:lower() .. " tree")
     while treeValid() and usable(axe) and axe.Parent == character do
         if (root.Position - tree.Position).Magnitude > 10 then break end
@@ -369,39 +675,75 @@ local function farmOne()
         if current < health then health = current lastProgress = os.clock() end
         if os.clock() - lastProgress > 20 then skipped[tree] = os.clock() + 30 break end
         local heading = Vector3.new(tree.Position.X - root.Position.X, 0, tree.Position.Z - root.Position.Z)
-        if heading.Magnitude > 0.01 and facingOrientation then
-            facingOrientation.CFrame = CFrame.lookAt(Vector3.zero, heading)
-            local target = axe:FindFirstChild("Target")
-            local origin = axe:FindFirstChild("Origin")
-            if target and target:IsA("ObjectValue") then target.Value = tree end
-            if origin and origin:IsA("Vector3Value") then origin.Value = tree.Position end
-            if axe.Enabled and root.CFrame.LookVector:Dot(heading.Unit) > 0.95 then axe:Activate() end
+        if heading.Magnitude > 0.01 then
+            if root.CFrame.LookVector:Dot(heading.Unit) < 0.95 then faceTree(root, tree, treeValid) end
+            if treeValid() and axe.Enabled then clickTree(tree, character) end
         end
         task.wait(math.max(0.3, tonumber(axe:GetAttribute("Cooldown")) or 0.6))
     end
     if not healthy(tree) then state.broken = state.broken + 1 end
     state.target = nil
-    stopFacing()
+    state.destinationTree = nil
+    releaseKeys()
 end
 
-local window = Luna:CreateWindow({Name = "Tree Farm", LoadingEnabled = false, ConfigSettings = {ConfigFolder = "MoneyTreeFarm"}, KeySystem = false})
+window = Luna:CreateWindow({Name = "Tree Farm", LoadingEnabled = false, ConfigSettings = {ConfigFolder = "MoneyTreeFarm"}, KeySystem = false})
+window.Bind = Enum.KeyCode.F8
 local tab = window:CreateTab({Name = "Farm", Icon = "home_filled", ImageSource = "Material", ShowTitle = true})
 statusLabel = tab:CreateLabel({Text = "Ready", Style = 1})
 local toggle = tab:CreateToggle({Name = "Auto farm trees", CurrentValue = false, Callback = function(value) state:SetEnabled(value) end}, "AutoFarm")
 tab:CreateToggle({Name = "Farm fruit below 10 hunger", Description = "Refill to 100, then resume money trees.", CurrentValue = true, Callback = function(value) state.autoFeed = value updateMode() end}, "AutoFeed")
 tab:CreateToggle({Name = "Auto buy axes", Description = "Best affordable axe, with a free Basic Axe as fallback.", CurrentValue = true, Callback = function(value) state.autoBuy = value end}, "AutoBuyAxes")
-tab:CreateToggle({Name = "WalkSpeed override", CurrentValue = false, Callback = function(value) state:SetSpeedEnabled(value) end}, "WalkSpeedEnabled")
-tab:CreateSlider({Name = "WalkSpeed", Range = {16, 60}, Increment = 1, CurrentValue = 24, Callback = function(value) state.walkSpeed = value end}, "WalkSpeed")
+tab:CreateToggle({Name = "Avoid threats", Description = "Skip unsafe trees and run away after damage or a close hostile.", CurrentValue = true, Callback = function(value)
+    state.avoidThreats = value
+    if not value then state.needRetreat = false end
+end}, "AvoidThreats")
 tab:CreateButton({Name = "Stop", Callback = function() state:SetEnabled(false) toggle:Set({CurrentValue = false}) end})
 tab:CreateButton({Name = "Unload", Callback = function() state:Destroy() end})
 Luna:LoadAutoloadConfig()
+launcherGui = Instance.new("ScreenGui")
+launcherGui.Name = "TreeFarmLauncher"
+launcherGui.ResetOnSpawn = false
+launcherGui.IgnoreGuiInset = true
+launcherGui.DisplayOrder = 1000000001
+launcherGui.Parent = player.PlayerGui
+launcherButton = Instance.new("TextButton")
+launcherButton.Name = "Farm"
+launcherButton.Size = UDim2.fromOffset(72, 44)
+launcherButton.Position = UDim2.new(0, 12, 1, -56)
+launcherButton.BackgroundColor3 = Color3.fromRGB(28, 32, 38)
+launcherButton.TextColor3 = Color3.new(1, 1, 1)
+launcherButton.Text = "Farm"
+launcherButton.TextSize = 16
+launcherButton.Parent = launcherGui
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = launcherButton
+launcherButton.Activated:Connect(function()
+    if panelBusy then return end
+    panelBusy = true
+    releaseKeys()
+    if window.State then
+        hideFarmWindow()
+    else
+        panelRequested = true
+        pressKey(Enum.KeyCode.F8)
+    end
+    task.wait(0.4)
+    panelBusy = false
+end)
+
 task.spawn(function()
     while state.alive do
-        if state.enabled then
+        launcherButton.Text = window.State and "Close" or "Farm"
+        if state.enabled and (window.State or panelRequested) then
+            releaseKeys()
+            status("Panel open; farming paused")
+        elseif state.enabled then
             local ok, err = pcall(farmOne)
             if not ok then
                 stopWalking()
-                stopFacing()
+                releaseKeys()
                 state.target = nil
                 status("Retrying after error")
                 warn("Tree Farm", err)
@@ -413,4 +755,4 @@ task.spawn(function()
 end)
 toggle:Set({CurrentValue = true})
 state:SetEnabled(true)
-print("Tree Farm walking version loaded")
+print("Tree Farm input version loaded; F8 opens the farm panel")
