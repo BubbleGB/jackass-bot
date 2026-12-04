@@ -136,8 +136,9 @@ local function steerToward(position, root, run, turnCamera)
         [Enum.KeyCode.A] = sideDot < -0.38
     }
     for _, key in ipairs(movementKeys) do setKey(key, wanted[key]) end
-    setKey(Enum.KeyCode.Left, turnCamera and sideDot < -0.3)
-    setKey(Enum.KeyCode.Right, turnCamera and sideDot > 0.3)
+    local angle = math.atan2(sideDot, frontDot)
+    setKey(Enum.KeyCode.Left, turnCamera and angle < -0.35)
+    setKey(Enum.KeyCode.Right, turnCamera and angle > 0.35)
     setKey(Enum.KeyCode.Q, run)
 end
 
@@ -399,48 +400,211 @@ local function nearest(root)
     return best
 end
 
+local function navigationParams(character)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character}
+    params.RespectCanCollide = true
+    params.IgnoreWater = false
+    return params
+end
+
+local function rootHeight(character, humanoid, root)
+    local height = humanoid.HipHeight + root.Size.Y / 2
+    local leg = character:FindFirstChild("Left Leg")
+    if humanoid.RigType == Enum.HumanoidRigType.R6 then height = height + (leg and leg.Size.Y or 2) end
+    return height
+end
+
+local function waterSurface()
+    local water = workspace:FindFirstChild("Water")
+    if water and water:IsA("BasePart") then return (workspace:GetAttribute("WaterY") or water.Position.Y) + water.Size.Y / 2 end
+    return -math.huge
+end
+
+local function dryFloor(position, params)
+    local hit = workspace:Raycast(position + Vector3.new(0, 5, 0), Vector3.new(0, -14, 0), params)
+    return hit and hit.Material ~= Enum.Material.Water and hit.Position.Y > waterSurface() + 0.2 and hit.Normal.Y > 0.5 and hit
+end
+
+local function inWater(humanoid, root, params)
+    if humanoid:GetState() == Enum.HumanoidStateType.Swimming then return true end
+    local hit = workspace:Raycast(root.Position + Vector3.new(0, 2, 0), Vector3.new(0, -6, 0), params)
+    return hit ~= nil and hit.Material == Enum.Material.Water
+end
+
+local function clearWalkSegment(root, position, height, params)
+    local target = position + Vector3.new(0, height, 0)
+    local delta = target - root.Position
+    if delta.Magnitude < 0.1 then return true end
+    if workspace:Blockcast(CFrame.new(root.Position), Vector3.new(3.2, 4, 3.2), delta, params) then return false end
+    for step = 1, math.max(1, math.ceil(delta.Magnitude / 4)) do
+        local point = root.Position:Lerp(target, step / math.max(1, math.ceil(delta.Magnitude / 4)))
+        local floor = dryFloor(point, params)
+        if not floor or math.abs(point.Y - height - floor.Position.Y) > 2.5 then return false end
+    end
+    return true
+end
+
+local function recoverStuck(root, destination, params, valid)
+    local delta = Vector3.new(destination.X - root.Position.X, 0, destination.Z - root.Position.Z)
+    if delta.Magnitude < 0.1 then return end
+    local side = Vector3.new(-delta.Z, 0, delta.X).Unit
+    for _, sign in ipairs({1, -1}) do
+        local target = root.Position + side * sign * 3
+        local floor = dryFloor(target, params)
+        if floor and not workspace:Blockcast(CFrame.new(root.Position), Vector3.new(3, 4, 3), target - root.Position, params) then
+            local deadline = os.clock() + 0.35
+            while valid() and os.clock() < deadline do steerToward(target, root, true, false) task.wait(0.04) end
+            return
+        end
+    end
+    if valid() then
+        setKey(Enum.KeyCode.Space, true)
+        steerToward(destination, root, true, false)
+        task.wait(0.18)
+        setKey(Enum.KeyCode.Space, false)
+    end
+end
+
+local function recoverWater(character, humanoid, root, baseValid)
+    releaseKeys()
+    status("Swimming to dry ground")
+    local params = navigationParams(character)
+    local shore
+    local nextShoreCheck = 0
+    local drySince
+    local rejected = {}
+    local bestShoreDistance = math.huge
+    local lastShoreProgress = os.clock()
+    local nextExitJump = 0
+    local function shoreKey(point) return math.floor(point.X / 16) .. ":" .. math.floor(point.Z / 16) end
+    while baseValid() do
+        if not inWater(humanoid, root, params) and humanoid.FloorMaterial ~= Enum.Material.Air and dryFloor(root.Position, params) then
+            drySince = drySince or os.clock()
+            if os.clock() - drySince > 0.4 then break end
+        else drySince = nil end
+        if os.clock() >= nextShoreCheck then
+            nextShoreCheck = os.clock() + 2
+            local best, score
+            for _, radius in ipairs({12, 24, 40, 64, 96, 144, 208, 288}) do
+                for index = 0, 15 do
+                    local angle = index * math.pi / 8
+                    local point = root.Position + Vector3.new(math.cos(angle) * radius, 45, math.sin(angle) * radius)
+                    local hit = workspace:Raycast(point, Vector3.new(0, -120, 0), params)
+                    if hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y > 0.6 and hit.Position.Y > waterSurface() + 0.2 and (rejected[shoreKey(hit.Position)] or 0) < os.clock() then
+                        local elevation = hit.Position.Y - waterSurface()
+                        local cost = radius + math.max(elevation, 0) * 3
+                        if not treeSafe(hit.Position) then cost = cost + 200 end
+                        if elevation < 18 and (not score or cost < score) then best, score = hit.Position, cost end
+                    end
+                end
+                if best and score < radius + 10 then break end
+            end
+            if best and (not shore or (best - shore).Magnitude > 3) then
+                bestShoreDistance = math.huge
+                lastShoreProgress = os.clock()
+            end
+            shore = best
+        end
+        setKey(Enum.KeyCode.Space, false)
+        if shore then
+            local distance = (Vector3.new(shore.X, 0, shore.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+            if distance < bestShoreDistance - 0.3 then bestShoreDistance = distance lastShoreProgress = os.clock() end
+            if distance > 7 then
+                status("Swimming to shore")
+                steerToward(shore, root, true, true)
+            elseif root.Position.Y < waterSurface() - 1 then
+                status("Floating up at shoreline")
+                releaseKeys()
+                lastShoreProgress = os.clock()
+            else
+                status("Jumping onto shore")
+                steerToward(shore, root, true, true)
+                if os.clock() >= nextExitJump then
+                    pressKey(Enum.KeyCode.Space, 0.12)
+                    nextExitJump = os.clock() + 1
+                end
+            end
+            if os.clock() - lastShoreProgress > 4 then
+                rejected[shoreKey(shore)] = os.clock() + 12
+                nextShoreCheck = 0
+            end
+        else
+            releaseKeys()
+            status("Floating up; looking for shoreline")
+        end
+        task.wait(0.05)
+    end
+    releaseKeys()
+    state.waterRecovery = false
+end
+
 local function walkTo(character, humanoid, root, destination, valid)
     releaseKeys()
     hideFarmWindow()
     if inputService:GetFocusedTextBox() then status("Waiting for text input to close") return false end
     if humanoid.Sit then pressKey(Enum.KeyCode.Space) task.wait(0.2) end
+    local params = navigationParams(character)
+    local height = rootHeight(character, humanoid, root)
     local arrived = false
-    for attempt = 1, 3 do
+    for attempt = 1, 4 do
         if not valid() then break end
-        local path = PathfindingService:CreatePath({AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4})
+        local path = PathfindingService:CreatePath({AgentRadius = 3, AgentHeight = 5, AgentCanJump = true, AgentCanClimb = true, WaypointSpacing = 4, Costs = {Water = math.huge}})
         local ok = pcall(function() path:ComputeAsync(root.Position, destination) end)
-        if not ok or path.Status ~= Enum.PathStatus.Success then task.wait(0.3) continue end
+        if not ok or path.Status ~= Enum.PathStatus.Success then task.wait(0.15) continue end
         local blocked = false
+        local stalled = false
         local nextIndex = 2
         local connection = path.Blocked:Connect(function(index)
             if index >= nextIndex then blocked = true end
         end)
         arrived = true
+        local points = path:GetWaypoints()
+        local index = 2
         local previousPosition = root.Position
-        for index, waypoint in ipairs(path:GetWaypoints()) do
-            if index == 1 then continue end
+        while index <= #points and valid() and not blocked do
             nextIndex = index
-            if not valid() or blocked then arrived = false break end
+            local waypoint = points[index]
+            if waypoint.Action ~= Enum.PathWaypointAction.Jump then
+                for lookahead = index + 1, math.min(#points, index + 8) do
+                    if points[lookahead].Action == Enum.PathWaypointAction.Jump then break end
+                    if (points[lookahead].Position - root.Position).Magnitude > 35 then break end
+                    if not clearWalkSegment(root, points[lookahead].Position, height, params) then break end
+                    index = lookahead
+                end
+                waypoint = points[index]
+                nextIndex = index
+            end
+            if not dryFloor(waypoint.Position + Vector3.new(0, height, 0), params) then blocked = true break end
             if waypoint.Action == Enum.PathWaypointAction.Jump then pressKey(Enum.KeyCode.Space) end
-            local deadline = os.clock() + math.max(5, (root.Position - waypoint.Position).Magnitude / math.max(humanoid.WalkSpeed, 1) * 3 + 2)
-            local bestDistance = math.huge
+            local deadline = os.clock() + math.max(4, (root.Position - waypoint.Position).Magnitude / math.max(humanoid.WalkSpeed, 1) * 2 + 2)
+            local progressPosition = root.Position
             local lastProgress = os.clock()
             while valid() and not blocked do
+                if inWater(humanoid, root, params) then state.waterRecovery = true blocked = true break end
                 local delta = root.Position - waypoint.Position
                 local horizontal = Vector3.new(delta.X, 0, delta.Z).Magnitude
-                if horizontal < 1.6 and math.abs(delta.Y) < 6 then break end
+                local tolerance = index == #points and 1.6 or math.clamp(humanoid.WalkSpeed * 0.08, 1.6, 2.4)
+                if horizontal < tolerance and math.abs(delta.Y - height) < 3 then break end
                 if inputService:GetFocusedTextBox() or (root.Position - previousPosition).Magnitude > math.max(12, humanoid.WalkSpeed * 0.3) then blocked = true break end
                 previousPosition = root.Position
-                if horizontal < bestDistance - 0.2 then bestDistance = horizontal lastProgress = os.clock() end
-                if os.clock() > deadline or os.clock() - lastProgress > 3 then blocked = true break end
+                if (root.Position - progressPosition).Magnitude > 0.4 then progressPosition = root.Position lastProgress = os.clock() end
+                if os.clock() > deadline or os.clock() - lastProgress > 0.75 then stalled = true blocked = true break end
                 steerToward(waypoint.Position, root, true, true)
-                task.wait(0.05)
+                task.wait(0.04)
             end
             if not valid() or blocked then arrived = false break end
+            index = index + 1
         end
         connection:Disconnect()
+        if blocked or not valid() then arrived = false end
         if arrived then break end
-        releaseKeys()
+        if state.waterRecovery then break end
+        if stalled and valid() then recoverStuck(root, destination, params, valid) end
+        for _, key in ipairs(movementKeys) do setKey(key, false) end
+        setKey(Enum.KeyCode.Left, false)
+        setKey(Enum.KeyCode.Right, false)
     end
     releaseKeys()
     return arrived and valid()
@@ -622,9 +786,16 @@ local function farmOne()
     local function baseValid()
         return state.alive and state.enabled and runId == generation and player.Character == character and humanoid.Health > 0 and not player:GetAttribute("IsInCutscene") and not panelRequested and not (window and window.State)
     end
+    local waterParams = navigationParams(character)
+    if state.waterRecovery or inWater(humanoid, root, waterParams) then
+        state.waterRecovery = true
+        recoverWater(character, humanoid, root, baseValid)
+        return
+    end
     if imminentThreat(root.Position) then requestRetreat() end
     if state.needRetreat then retreat(character, humanoid, root, baseValid) return end
     local function valid()
+        if inWater(humanoid, root, waterParams) then state.waterRecovery = true return false end
         if imminentThreat(root.Position) then requestRetreat() end
         return baseValid() and not state.needRetreat
     end
@@ -740,7 +911,7 @@ task.spawn(function()
             releaseKeys()
             status("Panel open; farming paused")
         elseif state.enabled then
-            local ok, err = pcall(farmOne)
+            local ok, err = xpcall(farmOne, debug.traceback)
             if not ok then
                 stopWalking()
                 releaseKeys()
